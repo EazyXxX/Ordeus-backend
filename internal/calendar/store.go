@@ -29,13 +29,14 @@ type NoteInput struct {
 
 // Task is a kanban card with a due date. The calendar only reads these.
 type Task struct {
-	ID          string `json:"id"`
-	Date        string `json:"date"`
-	Title       string `json:"title"`
-	Color       string `json:"color"`
-	Priority    string `json:"priority"`
-	ColumnTitle string `json:"columnTitle"`
-	ColumnColor string `json:"columnColor"`
+	ID          string  `json:"id"`
+	Date        string  `json:"date"`
+	Title       string  `json:"title"`
+	Color       string  `json:"color"`
+	Priority    string  `json:"priority"`
+	ColumnTitle string  `json:"columnTitle"`
+	ColumnColor string  `json:"columnColor"`
+	ProjectID   *string `json:"projectId"`
 }
 
 type Range struct {
@@ -62,7 +63,7 @@ func (s *store) inRange(ctx context.Context, userID, from, to string) (Range, er
 	}
 
 	rows, err = s.pool.Query(ctx, `
-		SELECT c.id::text, to_char(c.due_date, 'YYYY-MM-DD'), c.title, c.color, c.priority, k.title, k.color
+		SELECT c.id::text, to_char(c.due_date, 'YYYY-MM-DD'), c.title, c.color, c.priority, k.title, k.color, k.project_id::text
 		FROM kanban_cards c
 		JOIN kanban_columns k ON k.id = c.column_id
 		WHERE c.user_id = $1 AND c.due_date BETWEEN $2::date AND $3::date

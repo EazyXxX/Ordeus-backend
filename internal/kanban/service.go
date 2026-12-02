@@ -241,7 +241,7 @@ func (s *store) applyTasks(ctx context.Context, userID, captureID string, tasks 
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var columnID string
 		err := tx.QueryRow(ctx, `
-			SELECT id::text FROM kanban_columns WHERE user_id = $1
+			SELECT id::text FROM kanban_columns WHERE user_id = $1 AND project_id IS NULL
 			ORDER BY position, id LIMIT 1 FOR UPDATE`, userID).Scan(&columnID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoColumns

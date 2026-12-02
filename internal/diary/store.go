@@ -41,11 +41,13 @@ type Note struct {
 	Tags   []string  `json:"tags"`
 	Links  []NoteRef `json:"links"`
 	// Images are ids, oldest first; each is served at /api/diary/images/{id}.
-	Images    []string  `json:"images"`
-	FromAI    bool      `json:"fromAi"`
-	DailyDate *string   `json:"dailyDate"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Images []string `json:"images"`
+	// Drawings are Excalidraw schemes, oldest first.
+	Drawings  []DrawingRef `json:"drawings"`
+	FromAI    bool         `json:"fromAi"`
+	DailyDate *string      `json:"dailyDate"`
+	CreatedAt time.Time    `json:"createdAt"`
+	UpdatedAt time.Time    `json:"updatedAt"`
 }
 
 type Folder struct {
@@ -72,6 +74,8 @@ type Capture struct {
 	CreatedAt time.Time `json:"createdAt"`
 	// Images counts the pictures sent with the capture.
 	Images int `json:"images"`
+	// Drawings counts the schemes sent with it.
+	Drawings int `json:"drawings"`
 }
 
 type NoteFilter struct {
@@ -120,6 +124,10 @@ func (s *store) notes(ctx context.Context, userID string, filter NoteFilter) ([]
 			COALESCE((
 				SELECT array_agg(i.id::text ORDER BY i.id) FROM diary_note_images i WHERE i.note_id = n.id
 			), '{}'::text[]),
+			COALESCE((
+				SELECT jsonb_agg(jsonb_build_object('id', d.id, 'updatedAt', d.updated_at) ORDER BY d.id)
+				FROM diary_drawings d WHERE d.note_id = n.id
+			), '[]'::jsonb),
 			n.capture_id IS NOT NULL, to_char(n.daily_date, 'YYYY-MM-DD'), n.created_at, n.updated_at
 		FROM diary_notes n
 		LEFT JOIN diary_folders f ON f.id = n.folder_id
@@ -140,7 +148,7 @@ func (s *store) notes(ctx context.Context, userID string, filter NoteFilter) ([]
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Note, error) {
 		var note Note
-		err := row.Scan(&note.ID, &note.Title, &note.Body, &note.Folder, &note.Tags, &note.Links, &note.Images,
+		err := row.Scan(&note.ID, &note.Title, &note.Body, &note.Folder, &note.Tags, &note.Links, &note.Images, &note.Drawings,
 			&note.FromAI, &note.DailyDate, &note.CreatedAt, &note.UpdatedAt)
 		return note, err
 	})
@@ -260,8 +268,8 @@ func (s *store) deleteFolder(ctx context.Context, userID, id string) error {
 
 // createCapture stores the text and its pictures in one step, so the worker
 // never takes a capture whose pictures are still on their way.
-func (s *store) createCapture(ctx context.Context, userID, text, writtenOn string, images []upload, files imageFiles) (Capture, error) {
-	capture := Capture{Text: text, Status: statusPending, Images: len(images)}
+func (s *store) createCapture(ctx context.Context, userID, text, writtenOn string, images []upload, drawings []drawingInput, files imageFiles) (Capture, error) {
+	capture := Capture{Text: text, Status: statusPending, Images: len(images), Drawings: len(drawings)}
 	var written []string
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx,
@@ -284,6 +292,14 @@ func (s *store) createCapture(ctx context.Context, userID, text, writtenOn strin
 			}
 			written = append(written, id)
 		}
+		for _, drawing := range drawings {
+			_, err := tx.Exec(ctx, `
+				INSERT INTO diary_drawings (capture_id, user_id, scene, preview) VALUES ($1, $2, $3, $4)`,
+				capture.ID, userID, []byte(drawing.Scene), drawing.Preview)
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -296,7 +312,8 @@ func (s *store) createCapture(ctx context.Context, userID, text, writtenOn strin
 func (s *store) unfinishedCaptures(ctx context.Context, userID string) ([]Capture, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text, raw_text, status, error, created_at,
-			(SELECT count(*)::int FROM diary_note_images i WHERE i.capture_id = diary_captures.id)
+			(SELECT count(*)::int FROM diary_note_images i WHERE i.capture_id = diary_captures.id),
+			(SELECT count(*)::int FROM diary_drawings d WHERE d.capture_id = diary_captures.id)
 		FROM diary_captures
 		WHERE status <> 'done' AND user_id = $1
 		ORDER BY id`, userID)
@@ -313,18 +330,27 @@ func (s *store) retryCapture(ctx context.Context, userID, id string) error {
 	return requireRow(tag.RowsAffected(), err)
 }
 
+// A cancelled capture stays available for saving or retrying without losing its attachments.
+func (s *store) cancelCapture(ctx context.Context, userID, id string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE diary_captures SET status = 'failed', error = $3
+		WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'processing')`, id, userID, captureCancelled)
+	return requireRow(tag.RowsAffected(), err)
+}
+
 // keepCapture saves a failed capture as it is: the whole text, in the fallback
 // folder, with its pictures. The note does not count as sorted by the model.
 func (s *store) keepCapture(ctx context.Context, userID, id string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var text, language string
-		var images int
+		var images, drawings int
 		err := tx.QueryRow(ctx, `
 			SELECT c.raw_text, u.language,
-				(SELECT count(*)::int FROM diary_note_images i WHERE i.capture_id = c.id)
+				(SELECT count(*)::int FROM diary_note_images i WHERE i.capture_id = c.id),
+				(SELECT count(*)::int FROM diary_drawings d WHERE d.capture_id = c.id)
 			FROM diary_captures c JOIN users u ON u.id = c.user_id
 			WHERE c.id = $1 AND c.user_id = $2 AND c.status = 'failed'
-			FOR UPDATE OF c`, id, userID).Scan(&text, &language, &images)
+			FOR UPDATE OF c`, id, userID).Scan(&text, &language, &images, &drawings)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNotFound
 		}
@@ -341,23 +367,34 @@ func (s *store) keepCapture(ctx context.Context, userID, id string) error {
 			return err
 		}
 		title := keptTitle(text)
-		if title == "" {
+		switch {
+		case title == "" && images == 0 && drawings > 0:
+			title = drawingTitle(language)
+		case title == "":
 			title = withPhotoTitles([]plannedNote{{}}, language)[0].Title
 		}
 		noteID, err := insertNote(ctx, tx, userID, title, strings.TrimSpace(text), folderID, nil, nil)
 		if err != nil {
 			return err
 		}
-		if images > 0 {
-			if _, err := tx.Exec(ctx, `
-				UPDATE diary_note_images SET note_id = $1, capture_id = NULL WHERE capture_id = $2`, noteID, id); err != nil {
-				return err
-			}
+		if err := moveAttachments(ctx, tx, id, noteID); err != nil {
+			return err
 		}
 		_, err = tx.Exec(ctx,
 			`UPDATE diary_captures SET status = 'done', error = '', processed_at = now() WHERE id = $1`, id)
 		return err
 	})
+}
+
+// moveAttachments hands a capture's pictures and schemes to the note made of it.
+func moveAttachments(ctx context.Context, tx pgx.Tx, captureID, noteID string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE diary_note_images SET note_id = $1, capture_id = NULL WHERE capture_id = $2`, noteID, captureID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE diary_drawings SET note_id = $1, capture_id = NULL WHERE capture_id = $2`, noteID, captureID)
+	return err
 }
 
 func (s *store) deleteFailedCapture(ctx context.Context, userID, id string) error {
@@ -395,7 +432,7 @@ func (s *store) claimCapture(ctx context.Context) (claimedCapture, error) {
 
 func (s *store) failCapture(ctx context.Context, id, message string) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE diary_captures SET status = 'failed', error = $2 WHERE id = $1`, id, message)
+		`UPDATE diary_captures SET status = 'failed', error = $2 WHERE id = $1 AND status = 'processing'`, id, message)
 	return err
 }
 
@@ -434,6 +471,17 @@ func (s *store) organizerContext(ctx context.Context, userID string) (organizerC
 // applyPlan stores a whole plan atomically and finishes the capture.
 func (s *store) applyPlan(ctx context.Context, userID, captureID string, result plan, known []NoteRef) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Serialize publishing the notes with cancellation.
+		var active bool
+		err := tx.QueryRow(ctx, `
+			SELECT true FROM diary_captures WHERE id = $1 AND user_id = $2 AND status = 'processing' FOR UPDATE`,
+			captureID, userID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNotFound
+		}
+		if err != nil {
+			return err
+		}
 		ids := make([]string, len(result.Notes))
 		for i, note := range result.Notes {
 			folderID, err := ensureFolder(ctx, tx, userID, note.Folder)
@@ -456,8 +504,7 @@ func (s *store) applyPlan(ctx context.Context, userID, captureID string, result 
 		}
 		// The pictures go to the first note: a split capture rarely has a
 		// picture for each part, and the author can move them.
-		if _, err := tx.Exec(ctx, `
-			UPDATE diary_note_images SET note_id = $1, capture_id = NULL WHERE capture_id = $2`, ids[0], captureID); err != nil {
+		if err := moveAttachments(ctx, tx, captureID, ids[0]); err != nil {
 			return err
 		}
 		for i, note := range result.Notes {
@@ -472,7 +519,7 @@ func (s *store) applyPlan(ctx context.Context, userID, captureID string, result 
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			`UPDATE diary_captures SET status = 'done', error = '', processed_at = now() WHERE id = $1`, captureID)
 		return err
 	})

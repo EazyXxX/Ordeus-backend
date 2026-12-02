@@ -264,7 +264,7 @@ func TestBuildPromptIncludesContext(t *testing.T) {
 		Folders: []string{"Работа"},
 		Tags:    []string{"идея"},
 		Notes:   []NoteRef{{ID: "1", Title: "Старая заметка"}},
-	}, 0, 0, false)
+	}, attachments{}, false)
 	for _, part := range []string{
 		"Сегодня: 2026-11-06, пятница",
 		"2026-11-05 — четверг, вчера",
@@ -285,7 +285,7 @@ func (failingModel) Structured(context.Context, string, string, string, any, any
 }
 
 func TestOrganizeReportsModelFailure(t *testing.T) {
-	if _, err := organize(context.Background(), failingModel{}, "текст", "2026-11-06", organizerContext{}, nil, 0); err == nil {
+	if _, err := organize(context.Background(), failingModel{}, "текст", "2026-11-06", organizerContext{}, attachments{}); err == nil {
 		t.Fatal("expected an error")
 	}
 }
@@ -313,14 +313,14 @@ func TestWithDatedTitles(t *testing.T) {
 }
 
 func TestBuildPromptMentionsPictures(t *testing.T) {
-	prompt := buildPrompt("", "2026-11-06", organizerContext{Language: "en"}, 3, 5, false)
+	prompt := buildPrompt("", "2026-11-06", organizerContext{Language: "en"}, attachments{images: make([]ai.Image, 3), imageCount: 5}, false)
 	if !strings.Contains(prompt, "приложено фотографий: 5. Тебе показаны первые 3") {
 		t.Errorf("prompt lacks the pictures:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "на английском") {
 		t.Errorf("an English account without text gets no English rule:\n%s", prompt)
 	}
-	if strings.Contains(buildPrompt("запись", "2026-11-06", organizerContext{}, 0, 0, false), "фотографий") {
+	if strings.Contains(buildPrompt("запись", "2026-11-06", organizerContext{}, attachments{}, false), "фотографий") {
 		t.Error("a capture without pictures mentions them")
 	}
 }
@@ -344,7 +344,7 @@ func (m *visionModel) StructuredImages(_ context.Context, _, _, _ string, _, tar
 func TestOrganizeShowsPicturesAndKeepsTheirDescription(t *testing.T) {
 	model := &visionModel{}
 	images := []ai.Image{{ContentType: "image/jpeg"}, {ContentType: "image/png"}}
-	got, err := organize(context.Background(), model, "  ", "2026-11-06", organizerContext{}, images, 4)
+	got, err := organize(context.Background(), model, "  ", "2026-11-06", organizerContext{}, attachments{images: images, imageCount: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +415,7 @@ func TestOrganizeKeepsALongEntryWhole(t *testing.T) {
 	model := &scriptedModel{}
 	got, err := organize(context.Background(), model, text, "2026-11-12", organizerContext{
 		Notes: []NoteRef{{ID: "1", Title: "Старая"}},
-	}, nil, 0)
+	}, attachments{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestOrganizeRetriesACutOffAnswerWithoutExistingNotes(t *testing.T) {
 	model := &scriptedModel{errs: []error{fmt.Errorf("%w: unexpected end of JSON input", ai.ErrBadAnswer)}}
 	got, err := organize(context.Background(), model, "короткая запись", "2026-11-12", organizerContext{
 		Notes: []NoteRef{{ID: "1", Title: "Старая заметка"}},
-	}, nil, 0)
+	}, attachments{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestOrganizeRetriesACutOffAnswerWithoutExistingNotes(t *testing.T) {
 
 func TestOrganizeDoesNotRetryOtherFailures(t *testing.T) {
 	model := &scriptedModel{errs: []error{errors.New("offline")}}
-	if _, err := organize(context.Background(), model, "запись", "2026-11-12", organizerContext{}, nil, 0); err == nil {
+	if _, err := organize(context.Background(), model, "запись", "2026-11-12", organizerContext{}, attachments{}); err == nil {
 		t.Fatal("expected an error")
 	}
 	if len(model.prompts) != 1 {

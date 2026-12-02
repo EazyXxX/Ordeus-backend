@@ -137,14 +137,17 @@ func (s *store) createReport(ctx context.Context, userID string, week time.Time)
 	var counts struct{ previous, created, overdueOpen int }
 	err := s.pool.QueryRow(ctx, `
 		WITH cards AS (
-			SELECT created_at, due_date,
-				CASE WHEN column_id = kanban_done_column($1) THEN completed_at END AS done_at
-			FROM kanban_cards WHERE user_id = $1
+			SELECT c.created_at, c.due_date,
+				CASE WHEN c.column_id = kanban_done_column($1) THEN c.completed_at END AS done_at,
+				(c.column_id IS NOT DISTINCT FROM kanban_done_column($1)
+				 OR lower(btrim(k.title)) IN ('готово', 'done', 'архив', 'в архиве', 'archive', 'archived')) AS closed
+			FROM kanban_cards c JOIN kanban_columns k ON k.id = c.column_id
+			WHERE c.user_id = $1 AND k.project_id IS NULL
 		)
 		SELECT
 			count(*) FILTER (WHERE done_at >= $4 AND done_at < $2),
 			count(*) FILTER (WHERE created_at >= $2 AND created_at < $3),
-			count(*) FILTER (WHERE due_date < $5::date AND created_at < $3 AND (done_at IS NULL OR done_at >= $3))
+			count(*) FILTER (WHERE due_date < $5::date AND created_at < $3 AND NOT closed)
 		FROM cards`,
 		userID, week, end, week.AddDate(0, 0, -7), end.Format(time.DateOnly),
 	).Scan(&counts.previous, &counts.created, &counts.overdueOpen)

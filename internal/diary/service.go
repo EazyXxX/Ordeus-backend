@@ -7,13 +7,15 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
-	statusPending = "pending"
+	statusPending    = "pending"
+	captureCancelled = "cancelled"
 
 	// A local model can take minutes on a long entry.
 	organizeTimeout = 5 * time.Minute
@@ -28,6 +30,10 @@ type Service struct {
 	files    imageFiles
 	modelFor ModelFor
 	wake     chan struct{}
+
+	activeMu     sync.Mutex
+	activeID     string
+	cancelActive context.CancelFunc
 }
 
 // New keeps note images under uploadsDir.
@@ -82,11 +88,25 @@ func (s *Service) notifyWorker() {
 	}
 }
 
-func (s *Service) processNext(ctx context.Context) error {
-	capture, err := s.store.claimCapture(ctx)
+func (s *Service) processNext(parent context.Context) (resultErr error) {
+	s.activeMu.Lock()
+	capture, err := s.store.claimCapture(parent)
 	if err != nil {
+		s.activeMu.Unlock()
 		return err
 	}
+	ctx, cancel := context.WithCancel(parent)
+	s.activeID, s.cancelActive = capture.id, cancel
+	s.activeMu.Unlock()
+	defer func() {
+		s.activeMu.Lock()
+		defer s.activeMu.Unlock()
+		if ctx.Err() != nil && parent.Err() == nil {
+			resultErr = nil // The user cancelled; continue to the next capture.
+		}
+		s.activeID, s.cancelActive = "", nil
+		cancel()
+	}()
 	known, err := s.store.organizerContext(ctx, capture.userID)
 	if err != nil {
 		return s.fail(ctx, capture.id, err)
@@ -100,21 +120,33 @@ func (s *Service) processNext(ctx context.Context) error {
 	if err != nil {
 		return s.fail(ctx, capture.id, err)
 	}
-	images := s.files.modelImages(capture.userID, stored)
+	scenes, err := s.store.captureDrawings(ctx, capture.id)
+	if err != nil {
+		return s.fail(ctx, capture.id, err)
+	}
+	extra := attachments{
+		images:     s.files.modelImages(capture.userID, stored),
+		imageCount: len(stored),
+		drawings:   describeDrawings(scenes),
+	}
 
 	organizeCtx, cancel := context.WithTimeout(ctx, organizeTimeout)
 	defer cancel()
-	result, err := organize(organizeCtx, model, capture.text, capture.writtenOn, known, images, len(stored))
+	result, err := organize(organizeCtx, model, capture.text, capture.writtenOn, known, extra)
 	// A model that cannot see pictures refuses them. With text there is still
 	// enough to make the note, and the pictures go into it all the same.
-	if err != nil && len(images) > 0 && strings.TrimSpace(capture.text) != "" && organizeCtx.Err() == nil {
+	if err != nil && len(extra.images) > 0 && strings.TrimSpace(capture.text) != "" && organizeCtx.Err() == nil {
 		slog.Warn("organize with images failed, trying text alone", "id", capture.id, "error", err)
-		result, err = organize(organizeCtx, model, capture.text, capture.writtenOn, known, nil, len(stored))
+		extra.images = nil
+		result, err = organize(organizeCtx, model, capture.text, capture.writtenOn, known, extra)
 	}
 	if err != nil {
 		return s.fail(ctx, capture.id, err)
 	}
 	if err := s.store.applyPlan(ctx, capture.userID, capture.id, result, known.Notes); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil
+		}
 		return s.fail(ctx, capture.id, err)
 	}
 	slog.Info("capture organized", "id", capture.id, "notes", len(result.Notes))

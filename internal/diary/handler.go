@@ -1,6 +1,7 @@
 package diary
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -30,6 +31,11 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/diary/notes/{id}/images", s.uploadImage)
 	mux.HandleFunc("GET /api/diary/images/{id}", s.serveImage)
 	mux.HandleFunc("DELETE /api/diary/images/{id}", s.deleteImage)
+	mux.HandleFunc("POST /api/diary/notes/{id}/drawings", s.createDrawing)
+	mux.HandleFunc("GET /api/diary/drawings/{id}", s.getDrawing)
+	mux.HandleFunc("GET /api/diary/drawings/{id}/preview", s.drawingPreview)
+	mux.HandleFunc("PUT /api/diary/drawings/{id}", s.updateDrawing)
+	mux.HandleFunc("DELETE /api/diary/drawings/{id}", s.deleteDrawing)
 	mux.HandleFunc("POST /api/diary/proofread", s.proofreadNote)
 
 	mux.HandleFunc("GET /api/diary/folders", s.listFolders)
@@ -52,6 +58,7 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/diary/captures", s.listCaptures)
 	mux.HandleFunc("POST /api/diary/captures", s.createCapture)
 	mux.HandleFunc("POST /api/diary/captures/{id}/retry", s.retryCapture)
+	mux.HandleFunc("POST /api/diary/captures/{id}/cancel", s.cancelCapture)
 	mux.HandleFunc("POST /api/diary/captures/{id}/keep", s.keepCapture)
 	mux.HandleFunc("DELETE /api/diary/captures/{id}", s.deleteCapture)
 }
@@ -192,9 +199,10 @@ func (s *Service) createCapture(w http.ResponseWriter, r *http.Request) {
 		Today string `json:"today"`
 	}
 	var images []upload
+	var drawings []drawingInput
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		var problem string
-		input.Text, input.Today, images, problem = readCaptureForm(w, r)
+		input.Text, input.Today, images, drawings, problem = readCaptureForm(w, r)
 		if problem != "" {
 			httpjson.Error(w, http.StatusBadRequest, problem)
 			return
@@ -207,11 +215,11 @@ func (s *Service) createCapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.Text = strings.TrimSpace(input.Text)
-	if (input.Text == "" && len(images) == 0) || utf8.RuneCountInString(input.Text) > maxCaptureText {
+	if (input.Text == "" && len(images) == 0 && len(drawings) == 0) || utf8.RuneCountInString(input.Text) > maxCaptureText {
 		httpjson.Error(w, http.StatusBadRequest, "text must be 1 to 50000 characters long")
 		return
 	}
-	capture, err := s.store.createCapture(r.Context(), auth.UserID(r.Context()), input.Text, input.Today, images, s.files)
+	capture, err := s.store.createCapture(r.Context(), auth.UserID(r.Context()), input.Text, input.Today, images, drawings, s.files)
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -232,6 +240,20 @@ func (s *Service) retryCapture(w http.ResponseWriter, r *http.Request) {
 	finish(w, r, err)
 }
 
+func (s *Service) cancelCapture(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpjson.PathID(w, r)
+	if !ok {
+		return
+	}
+	s.activeMu.Lock()
+	err := s.store.cancelCapture(r.Context(), auth.UserID(r.Context()), id)
+	if err == nil && s.activeID == id {
+		s.cancelActive()
+	}
+	s.activeMu.Unlock()
+	finish(w, r, err)
+}
+
 // keepCapture turns a capture the model could not sort into a plain note.
 func (s *Service) keepCapture(w http.ResponseWriter, r *http.Request) {
 	if id, ok := httpjson.PathID(w, r); ok {
@@ -239,30 +261,45 @@ func (s *Service) keepCapture(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// readCaptureForm reads the text, the day and up to ten pictures.
-func readCaptureForm(w http.ResponseWriter, r *http.Request) (text, today string, images []upload, problem string) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxNoteImages*maxImageBytes+1<<20)
+// readCaptureForm reads the text, the day, up to ten pictures and up to five
+// schemes, each scheme a JSON field like the body of a drawing request.
+func readCaptureForm(w http.ResponseWriter, r *http.Request) (text, today string, images []upload, drawings []drawingInput, problem string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxNoteImages*maxImageBytes+maxNoteDrawings*(maxSceneBytes+maxPreviewBytes)+1<<20)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		return "", "", nil, "invalid form"
+		return "", "", nil, nil, "invalid form"
 	}
 	defer r.MultipartForm.RemoveAll()
 	files := r.MultipartForm.File["file"]
 	if len(files) > maxNoteImages {
-		return "", "", nil, errTooManyImages.Error()
+		return "", "", nil, nil, errTooManyImages.Error()
 	}
 	for _, header := range files {
 		file, err := header.Open()
 		if err != nil {
-			return "", "", nil, "could not read the image"
+			return "", "", nil, nil, "could not read the image"
 		}
 		data, contentType, err := readImageFile(file)
 		file.Close()
 		if err != nil {
-			return "", "", nil, err.Error()
+			return "", "", nil, nil, err.Error()
 		}
 		images = append(images, upload{data: data, contentType: contentType})
 	}
-	return r.FormValue("text"), r.FormValue("today"), images, ""
+	fields := r.MultipartForm.Value["drawing"]
+	if len(fields) > maxNoteDrawings {
+		return "", "", nil, nil, errTooManyDrawings.Error()
+	}
+	for _, field := range fields {
+		var drawing drawingInput
+		if err := json.Unmarshal([]byte(field), &drawing); err != nil {
+			return "", "", nil, nil, "invalid drawing"
+		}
+		if problem := drawing.problem(); problem != "" {
+			return "", "", nil, nil, problem
+		}
+		drawings = append(drawings, drawing)
+	}
+	return r.FormValue("text"), r.FormValue("today"), images, drawings, ""
 }
 
 // deleteCapture removes a failed capture and the pictures that came with it.

@@ -119,12 +119,8 @@ func seedColumns(ctx context.Context, tx pgx.Tx, userID, language string) error 
 	if err != nil || hasColumns {
 		return err
 	}
-	for position, column := range defaultColumns[language] {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO kanban_columns (user_id, title, color, position) VALUES ($1, $2, $3, $4)`,
-			userID, column.title, column.color, position); err != nil {
-			return err
-		}
+	if err := InsertDefaultTaskColumns(ctx, tx, userID, language, nil); err != nil {
+		return err
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE users SET
@@ -132,6 +128,18 @@ func seedColumns(ctx context.Context, tx pgx.Tx, userID, language string) error 
 			done_column_id = (SELECT id FROM kanban_columns WHERE user_id = $1 ORDER BY position DESC, id DESC LIMIT 1)
 		WHERE id = $1`, userID)
 	return err
+}
+
+// InsertDefaultTaskColumns seeds the columns for a new board.
+func InsertDefaultTaskColumns(ctx context.Context, tx pgx.Tx, userID, language string, projectID *string) error {
+	for position, column := range defaultColumns[language] {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO kanban_columns (user_id, title, color, position, project_id) VALUES ($1, $2, $3, $4, $5)`,
+			userID, column.title, column.color, position, projectID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // credentials returns the stored hash for an email.
@@ -243,8 +251,8 @@ func (s *store) updateTaskSettings(ctx context.Context, userID string, settings 
 		tag, err := tx.Exec(ctx, `
 			UPDATE users SET task_categories = $2, backlog_column_id = $3::uuid, done_column_id = $4::uuid
 			WHERE id = $1
-				AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM kanban_columns WHERE id = $3::uuid AND user_id = $1))
-				AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM kanban_columns WHERE id = $4::uuid AND user_id = $1))`,
+				AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM kanban_columns WHERE id = $3::uuid AND user_id = $1 AND project_id IS NULL))
+				AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM kanban_columns WHERE id = $4::uuid AND user_id = $1 AND project_id IS NULL))`,
 			userID, settings.Categories, settings.BacklogColumnID, settings.DoneColumnID)
 		if err != nil {
 			return err

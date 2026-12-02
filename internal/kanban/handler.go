@@ -20,6 +20,8 @@ const (
 	maxTitleLength       = 200
 	maxDescriptionLength = 10_000
 	maxCategoryLength    = 50
+	maxCardTags          = 12
+	maxTagLength         = 40
 	maxChecklistItems    = 100
 )
 
@@ -41,6 +43,9 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/kanban/captures", s.createCapture)
 	mux.HandleFunc("POST /api/kanban/captures/{id}/retry", s.retryCapture)
 	mux.HandleFunc("DELETE /api/kanban/captures/{id}", s.deleteCapture)
+	mux.HandleFunc("GET /api/kanban/projects", h.listProjects)
+	mux.HandleFunc("POST /api/kanban/projects", h.createProject)
+	mux.HandleFunc("PATCH /api/kanban/projects/{id}", h.renameProject)
 	mux.HandleFunc("GET /api/kanban/board", h.getBoard)
 	mux.HandleFunc("POST /api/kanban/columns", h.createColumn)
 	mux.HandleFunc("PATCH /api/kanban/columns/{id}", h.updateColumn)
@@ -56,7 +61,14 @@ func (s *Service) Register(mux *http.ServeMux) {
 }
 
 func (h *handler) getBoard(w http.ResponseWriter, r *http.Request) {
-	board, err := h.store.board(r.Context(), auth.UserID(r.Context()))
+	var projectID *string
+	if id := r.URL.Query().Get("project"); id != "" {
+		if !validID(w, id) {
+			return
+		}
+		projectID = &id
+	}
+	board, err := h.store.board(r.Context(), auth.UserID(r.Context()), projectID)
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -66,12 +78,16 @@ func (h *handler) getBoard(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) createColumn(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Title string `json:"title"`
+		Title     string  `json:"title"`
+		ProjectID *string `json:"projectId"`
 	}
 	if !httpjson.Bind(w, r, &input) || !validTitle(w, &input.Title) {
 		return
 	}
-	column, err := h.store.createColumn(r.Context(), auth.UserID(r.Context()), input.Title)
+	if input.ProjectID != nil && !validID(w, *input.ProjectID) {
+		return
+	}
+	column, err := h.store.createColumn(r.Context(), auth.UserID(r.Context()), input.Title, input.ProjectID)
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -132,12 +148,18 @@ func (h *handler) createCard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) updateCard(w http.ResponseWriter, r *http.Request) {
-	var input CardInput
+	var input struct {
+		CardInput
+		ColumnID *string `json:"columnId"`
+	}
 	id, ok := httpjson.PathID(w, r)
-	if !ok || !httpjson.Bind(w, r, &input) || !validCard(w, &input) {
+	if !ok || !httpjson.Bind(w, r, &input) || !validCard(w, &input.CardInput) {
 		return
 	}
-	finish(w, r, h.store.updateCard(r.Context(), auth.UserID(r.Context()), id, input))
+	if input.ColumnID != nil && !validID(w, *input.ColumnID) {
+		return
+	}
+	finish(w, r, h.store.updateCard(r.Context(), auth.UserID(r.Context()), id, input.CardInput, input.ColumnID))
 }
 
 func (h *handler) deleteCard(w http.ResponseWriter, r *http.Request) {
@@ -190,12 +212,19 @@ func validCard(w http.ResponseWriter, input *CardInput) bool {
 func cardProblem(input *CardInput) string {
 	input.Checklist = cleanChecklist(input.Checklist)
 	input.Category = strings.TrimSpace(input.Category)
+	input.Tags = cleanTags(input.Tags)
 
 	switch {
 	case utf8.RuneCountInString(input.Description) > maxDescriptionLength:
 		return "description is too long"
 	case utf8.RuneCountInString(input.Category) > maxCategoryLength:
 		return "category is too long"
+	case len(input.Tags) > maxCardTags:
+		return "too many tags"
+	case slices.ContainsFunc(input.Tags, func(tag string) bool {
+		return utf8.RuneCountInString(tag) > maxTagLength || strings.ContainsAny(tag, ",#\r\n")
+	}):
+		return "invalid tag"
 	case !slices.Contains(Colors, input.Color):
 		return "unknown color"
 	case !slices.Contains(priorities, input.Priority):
@@ -210,6 +239,23 @@ func cardProblem(input *CardInput) string {
 		return "checklist item is too long"
 	}
 	return ""
+}
+
+func cleanTags(tags []string) []string {
+	if tags == nil {
+		return nil
+	}
+	result := make([]string, 0, len(tags))
+	seen := make(map[string]bool)
+	for _, tag := range tags {
+		tag = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(tag), "#"))
+		key := strings.ToLower(tag)
+		if tag != "" && !seen[key] {
+			result = append(result, tag)
+			seen[key] = true
+		}
+	}
+	return result
 }
 
 func validDate(date *string) bool {
